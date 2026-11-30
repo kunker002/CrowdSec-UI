@@ -10,9 +10,14 @@
   };
 
   const state = {
+    authenticated: false,
+    authEnabled: true,
+    username: 'admin',
+    lockoutUntilMs: 0,
+    sseSource: null,
     activeView: 'decisions',
     decisions: {
-      scopeTab: 'local', // default to local != CAPI so real attacks stand out immediately
+      scopeTab: 'local',
       origin: '',
       type: '',
       search: '',
@@ -135,19 +140,107 @@
 
   async function apiFetch(path, options = {}) {
     const resp = await fetch(path, {
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
       ...options
     });
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401 && data.auth_required) {
+      showLoginGate();
+      throw new Error('会话已过期，请重新登录');
+    }
     if (!resp.ok) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
+      const err = new Error(data.error || `HTTP ${resp.status}`);
+      err.status = resp.status;
+      err.payload = data;
+      throw err;
     }
     return data;
+  }
+
+  // --- Authentication Gate & Anti-Brute-Force UI ---
+
+  function showLoginGate(meta = {}) {
+    state.authenticated = false;
+    if (state.sseSource) {
+      state.sseSource.close();
+      state.sseSource = null;
+    }
+    $('app-shell').hidden = true;
+    $('login-screen').hidden = false;
+
+    if (meta.client_ip) {
+      $('login-client-ip').textContent = `IP: ${meta.client_ip}`;
+    }
+    if (meta.max_retry && meta.ban_minutes) {
+      $('login-policy-hint').textContent = `防爆破保护：连续失败 ${meta.max_retry} 次锁定 ${meta.ban_minutes} 分钟`;
+    }
+    if (meta.locked && meta.retry_after_sec > 0) {
+      applyLockoutCountdown(meta.retry_after_sec);
+    }
+    setTimeout(() => $('login-password').focus(), 40);
+  }
+
+  function applyLockoutCountdown(seconds) {
+    state.lockoutUntilMs = Date.now() + seconds * 1000;
+    const box = $('login-alert-box');
+    const btn = $('login-submit-btn');
+    box.hidden = false;
+    btn.disabled = true;
+    updateLockoutUI();
+  }
+
+  function updateLockoutUI() {
+    if (state.lockoutUntilMs <= 0) return;
+    const remSec = Math.ceil((state.lockoutUntilMs - Date.now()) / 1000);
+    const box = $('login-alert-box');
+    const btn = $('login-submit-btn');
+    if (remSec <= 0) {
+      state.lockoutUntilMs = 0;
+      btn.disabled = false;
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.textContent = `触发防爆破锁定：当前 IP 请求已被阻断，请在 ${formatRemainingSec(remSec)} 后重试`;
+  }
+
+  async function enterAuthenticatedApp(meData) {
+    state.authenticated = true;
+    state.authEnabled = Boolean(meData.auth_enabled);
+    state.username = meData.username || 'admin';
+
+    $('login-screen').hidden = true;
+    $('app-shell').hidden = false;
+    $('logout-btn').hidden = !state.authEnabled;
+    $('open-security-btn').hidden = !state.authEnabled;
+    $('security-btn-label').textContent = state.username;
+
+    if (meData.using_temp_password) {
+      toast('提示：当前使用的是启动随机初始密码，建议点击右上角账号按钮修改并保存永久密码');
+    }
+
+    await Promise.all([refreshStatusAndStats(), loadDecisions()]);
+    connectSSE();
+  }
+
+  async function checkInitialAuth() {
+    try {
+      const me = await apiFetch('/api/auth/me');
+      if (me.authenticated) {
+        await enterAuthenticatedApp(me);
+      } else {
+        showLoginGate(me);
+      }
+    } catch (err) {
+      showLoginGate();
+    }
   }
 
   // --- Data Loaders ---
 
   async function refreshStatusAndStats() {
+    if (!state.authenticated) return;
     try {
       const [status, stats] = await Promise.all([
         apiFetch('/api/status'),
@@ -228,6 +321,7 @@
   }
 
   async function loadDecisions() {
+    if (!state.authenticated) return;
     const d = state.decisions;
     const params = new URLSearchParams({
       scope_tab: d.scopeTab,
@@ -306,6 +400,7 @@
   }
 
   async function loadAlerts() {
+    if (!state.authenticated) return;
     const a = state.alerts;
     const params = new URLSearchParams({
       q: a.search,
@@ -446,7 +541,11 @@
   // --- Real-Time SSE Stream Connection ---
 
   function connectSSE() {
+    if (state.sseSource) {
+      state.sseSource.close();
+    }
     const es = new EventSource('/api/events');
+    state.sseSource = es;
 
     es.addEventListener('history', (e) => {
       try {
@@ -497,8 +596,10 @@
     };
   }
 
-  // --- Live Countdown Ticker for Remaining Ban Time ---
+  // --- Live Countdown Ticker for Remaining Ban Time & Login Lockout ---
   setInterval(() => {
+    updateLockoutUI();
+    if (!state.authenticated) return;
     const cells = document.querySelectorAll('[data-rem-until]');
     const now = Date.now();
     cells.forEach((cell) => {
@@ -511,7 +612,7 @@
     });
   }, 1000);
 
-  // --- Actions: Unban, Ban, IP Probe, Settings ---
+  // --- Actions: Unban, Ban, IP Probe, Settings, Security ---
 
   async function handleUnban(ip, id = 0) {
     try {
@@ -530,7 +631,6 @@
   async function openIPInspector(ip) {
     const cleanIP = (ip || '').trim();
     if (!cleanIP) return;
-    // Strip CIDR suffix if probing from a range row
     const probeTarget = cleanIP.includes('/') ? cleanIP.split('/')[0] : cleanIP;
 
     $('ip-modal').hidden = false;
@@ -633,6 +733,63 @@
     }
   }
 
+  function renderSecuritySummary(sum) {
+    $('sec-stat-sessions').textContent = formatNumber(sum.active_sessions);
+    $('sec-stat-fails').textContent = formatNumber(sum.total_failed_logins);
+    $('sec-stat-lockouts').textContent = formatNumber(sum.total_lockouts);
+    $('sec-new-user').value = sum.username || 'admin';
+    $('sec-max-retry').value = sum.max_retry || 5;
+    $('sec-ban-minutes').value = sum.ban_minutes || 15;
+
+    const lockedSec = $('sec-locked-ips-section');
+    const lockedList = $('sec-locked-ips-list');
+    if (sum.locked_ips && sum.locked_ips.length > 0) {
+      lockedSec.hidden = false;
+      lockedList.innerHTML = sum.locked_ips.map((item) => `
+        <div class="switch-row" style="padding:7px 12px;">
+          <div>
+            <span class="mono" style="color:var(--danger); font-weight:600;">${escapeHTML(item.ip)}</span>
+            <span class="form-hint" style="margin-left:8px;">第 ${item.strikes} 级封锁 · 剩余 ${escapeHTML(formatRemainingSec(item.remaining_sec))}</span>
+          </div>
+          <button type="button" class="btn btn-sm" data-unlock-auth-ip="${escapeHTML(item.ip)}">解除锁定</button>
+        </div>
+      `).join('');
+    } else {
+      lockedSec.hidden = true;
+      lockedList.innerHTML = '';
+    }
+
+    const auditList = $('sec-audit-list');
+    if (!sum.recent_events || sum.recent_events.length === 0) {
+      auditList.innerHTML = '<div style="font-size:12px; color:var(--text-muted); padding:8px;">暂无认证审计事件</div>';
+    } else {
+      auditList.innerHTML = sum.recent_events.slice(0, 20).map((ev) => {
+        const color = ev.kind === 'lockout' ? 'var(--danger)' : (ev.kind === 'login_fail' ? 'var(--warning)' : 'var(--accent-primary)');
+        return `
+          <div class="stream-item" style="padding:7px 10px;">
+            <div class="stream-item-top">
+              <span style="color:${color}; font-weight:600;">[${escapeHTML(ev.kind)}] ${escapeHTML(ev.ip)}</span>
+              <span class="mono" style="color:var(--text-muted);">${escapeHTML(formatClock(ev.timestamp))}</span>
+            </div>
+            <div style="font-size:12px; color:var(--text-secondary);">账号: ${escapeHTML(ev.username || '--')} · ${escapeHTML(ev.detail)}</div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  async function openSecurityModal() {
+    $('sec-current-pw').value = '';
+    $('sec-new-pw').value = '';
+    $('security-modal').hidden = false;
+    try {
+      const sum = await apiFetch('/api/auth/security');
+      renderSecuritySummary(sum);
+    } catch (err) {
+      toast(`加载安全状态失败: ${err.message}`);
+    }
+  }
+
   // --- Event Listeners Binding ---
 
   function switchView(view) {
@@ -667,6 +824,88 @@
       localStorage.setItem('crowdsec_ui_theme', cur);
     });
 
+    // Login Form Submit
+    $('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (state.lockoutUntilMs > Date.now()) return;
+      const btn = $('login-submit-btn');
+      const alertBox = $('login-alert-box');
+      btn.disabled = true;
+      alertBox.hidden = true;
+
+      try {
+        const res = await apiFetch('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: $('login-username').value.trim(),
+            password: $('login-password').value
+          })
+        });
+        $('login-password').value = '';
+        await enterAuthenticatedApp({
+          auth_enabled: true,
+          authenticated: true,
+          username: res.username,
+          using_temp_password: res.using_temp_password
+        });
+      } catch (err) {
+        if (err.status === 429 && err.payload && err.payload.retry_after_sec) {
+          applyLockoutCountdown(err.payload.retry_after_sec);
+        } else {
+          alertBox.hidden = false;
+          alertBox.textContent = err.message || '登录失败';
+          btn.disabled = false;
+          $('login-password').select();
+        }
+      } finally {
+        if (state.lockoutUntilMs <= Date.now()) {
+          btn.disabled = false;
+        }
+      }
+    });
+
+    // Logout
+    $('logout-btn').addEventListener('click', async () => {
+      try {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      } catch (_) {}
+      toast('已安全退出登录');
+      showLoginGate();
+    });
+
+    // Security Modal
+    $('open-security-btn').addEventListener('click', openSecurityModal);
+    $('security-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = $('sec-save-btn');
+      btn.disabled = true;
+      try {
+        const res = await apiFetch('/api/auth/password', {
+          method: 'POST',
+          body: JSON.stringify({
+            current_password: $('sec-current-pw').value,
+            new_username: $('sec-new-user').value.trim(),
+            new_password: $('sec-new-pw').value,
+            max_retry: Number($('sec-max-retry').value) || 5,
+            ban_minutes: Number($('sec-ban-minutes').value) || 15,
+            persist: $('sec-persist-checkbox').checked
+          })
+        });
+        toast(res.message || '安全设置已更新');
+        $('sec-current-pw').value = '';
+        $('sec-new-pw').value = '';
+        if (res.summary) {
+          state.username = res.summary.username;
+          $('security-btn-label').textContent = state.username;
+          renderSecuritySummary(res.summary);
+        }
+      } catch (err) {
+        toast(`保存失败: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     // Main view tabs
     document.querySelectorAll('.nav-tab').forEach((btn) => {
       btn.addEventListener('click', () => switchView(btn.dataset.view));
@@ -691,7 +930,6 @@
     }));
     $('decision-origin-select').addEventListener('change', (e) => {
       state.decisions.origin = e.target.value;
-      // If user explicitly selects CAPI origin while on local tab, switch scope tab to all
       if (e.target.value === 'CAPI' && state.decisions.scopeTab === 'local') {
         state.decisions.scopeTab = 'all';
         document.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.scope === 'all'));
@@ -766,11 +1004,24 @@
       }
     });
 
-    // Delegated table clicks (Unban, Copy, Probe, Quick Ban)
+    // Delegated clicks (Modal close, Unban, Copy, Probe, Quick Ban, Unlock Auth IP)
     document.body.addEventListener('click', async (e) => {
       const closeTarget = e.target.closest('[data-close-modal]');
       if (closeTarget) {
         $(closeTarget.dataset.closeModal).hidden = true;
+        return;
+      }
+
+      const unlockAuthBtn = e.target.closest('[data-unlock-auth-ip]');
+      if (unlockAuthBtn) {
+        const ip = unlockAuthBtn.dataset.unlockAuthIp;
+        try {
+          const res = await apiFetch(`/api/auth/locks?ip=${encodeURIComponent(ip)}`, { method: 'DELETE' });
+          toast(res.message || `已解锁 ${ip}`);
+          if (res.summary) renderSecuritySummary(res.summary);
+        } catch (err) {
+          toast(`解锁失败: ${err.message}`);
+        }
         return;
       }
 
@@ -946,6 +1197,5 @@
 
   // Boot
   initEvents();
-  Promise.all([refreshStatusAndStats(), loadDecisions()]);
-  connectSSE();
+  checkInitialAuth();
 })();

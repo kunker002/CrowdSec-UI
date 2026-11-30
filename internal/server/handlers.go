@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kunker002/CrowdSec-UI/internal/auth"
 	"github.com/kunker002/CrowdSec-UI/internal/config"
 	"github.com/kunker002/CrowdSec-UI/internal/crowdsec"
 )
@@ -17,13 +19,15 @@ import (
 type Server struct {
 	cfgMgr *config.Manager
 	engine *crowdsec.Engine
+	guard  *auth.Guard
 	webFS  fs.FS
 }
 
-func New(cfgMgr *config.Manager, engine *crowdsec.Engine, webFS fs.FS) *Server {
+func New(cfgMgr *config.Manager, engine *crowdsec.Engine, guard *auth.Guard, webFS fs.FS) *Server {
 	return &Server{
 		cfgMgr: cfgMgr,
 		engine: engine,
+		guard:  guard,
 		webFS:  webFS,
 	}
 }
@@ -31,6 +35,15 @@ func New(cfgMgr *config.Manager, engine *crowdsec.Engine, webFS fs.FS) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
+	// Authentication & anti-brute-force endpoints
+	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("GET /api/auth/security", s.handleAuthSecurity)
+	mux.HandleFunc("POST /api/auth/password", s.handleAuthChangePassword)
+	mux.HandleFunc("DELETE /api/auth/locks", s.handleAuthUnlockIP)
+
+	// CrowdSec business API endpoints
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /api/decisions", s.handleListDecisions)
@@ -47,32 +60,295 @@ func (s *Server) Handler() http.Handler {
 	fileServer := http.FileServer(http.FS(s.webFS))
 	mux.Handle("/", fileServer)
 
-	return s.authMiddleware(mux)
+	return s.securityHeadersMiddleware(s.authMiddleware(mux))
+}
+
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/") {
+		path := r.URL.Path
+		// Static frontend assets and public auth status/login/logout endpoints pass through
+		if !strings.HasPrefix(path, "/api/") ||
+			path == "/api/auth/me" ||
+			path == "/api/auth/login" ||
+			path == "/api/auth/logout" {
 			next.ServeHTTP(w, r)
 			return
 		}
+
 		cfg := s.cfgMgr.Get()
-		if cfg.AuthToken == "" {
+		if !cfg.AuthEnabled {
 			next.ServeHTTP(w, r)
 			return
 		}
-		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if tok == "" {
-			tok = r.Header.Get("X-Auth-Token")
+
+		clientIP := s.guard.ExtractClientIP(r)
+
+		// 1. Check session cookie (HttpOnly SameSite=Strict)
+		if c, err := r.Cookie(auth.CookieName); err == nil && c.Value != "" {
+			if _, ok := s.guard.ValidateSession(c.Value); ok {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
-		if tok == "" {
-			tok = r.URL.Query().Get("token")
+
+		// 2. Check optional static Bearer token
+		authHeader := r.Header.Get("Authorization")
+		if strings.HasPrefix(authHeader, "Bearer ") {
+			tok := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+			if s.guard.ValidateBearerToken(clientIP, tok) {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
-		if tok != cfg.AuthToken {
-			writeError(w, http.StatusUnauthorized, "需要有效的控制台访问令牌 (Auth Token)")
+		if tok := strings.TrimSpace(r.Header.Get("X-Auth-Token")); tok != "" {
+			if s.guard.ValidateBearerToken(clientIP, tok) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		// 3. Check HTTP Basic Auth (protected by anti-brute-force Guard!)
+		if user, pass, hasBasic := r.BasicAuth(); hasBasic {
+			_, err := s.guard.Authenticate(r.Context(), clientIP, user, pass, false)
+			if err == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			var lockErr *auth.LockoutError
+			if errors.As(err, &lockErr) {
+				w.Header().Set("Retry-After", strconv.FormatInt(lockErr.RemainingSec, 10))
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{
+					"ok":              false,
+					"locked":          true,
+					"retry_after_sec": lockErr.RemainingSec,
+					"error":           lockErr.Error(),
+				})
+				return
+			}
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"ok":    false,
+				"error": err.Error(),
+			})
 			return
 		}
-		next.ServeHTTP(w, r)
+
+		// Prompt Basic Auth header only for CLI clients like curl
+		if strings.Contains(strings.ToLower(r.UserAgent()), "curl/") {
+			w.Header().Set("WWW-Authenticate", `Basic realm="CrowdSec-UI"`)
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"ok":            false,
+			"auth_required": true,
+			"error":         "未登录或会话已过期，请先登录控制台",
+		})
+	})
+}
+
+func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	pub := s.cfgMgr.Public()
+	clientIP := s.guard.ExtractClientIP(r)
+
+	if !pub.AuthEnabled {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_enabled":  false,
+			"authenticated": true,
+			"username":      pub.AuthUsername,
+			"client_ip":     clientIP,
+		})
+		return
+	}
+
+	if c, err := r.Cookie(auth.CookieName); err == nil && c.Value != "" {
+		if sess, ok := s.guard.ValidateSession(c.Value); ok {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"auth_enabled":        true,
+				"authenticated":       true,
+				"username":            sess.Username,
+				"using_temp_password": pub.UsingTempPW,
+				"client_ip":           clientIP,
+			})
+			return
+		}
+	}
+
+	resp := map[string]any{
+		"auth_enabled":  true,
+		"authenticated": false,
+		"client_ip":     clientIP,
+		"max_retry":     pub.AuthMaxRetry,
+		"ban_minutes":   pub.AuthBanMinutes,
+	}
+	if lockErr := s.guard.CheckLocked(clientIP); lockErr != nil {
+		resp["locked"] = true
+		resp["retry_after_sec"] = lockErr.RemainingSec
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgMgr.Get()
+	if !cfg.AuthEnabled {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": cfg.AuthUsername})
+		return
+	}
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "登录请求格式无效")
+		return
+	}
+
+	clientIP := s.guard.ExtractClientIP(r)
+	sess, err := s.guard.Authenticate(r.Context(), clientIP, strings.TrimSpace(req.Username), req.Password, true)
+	if err != nil {
+		var lockErr *auth.LockoutError
+		if errors.As(err, &lockErr) {
+			w.Header().Set("Retry-After", strconv.FormatInt(lockErr.RemainingSec, 10))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"ok":              false,
+				"locked":          true,
+				"retry_after_sec": lockErr.RemainingSec,
+				"strikes":         lockErr.Strikes,
+				"error":           lockErr.Error(),
+			})
+			return
+		}
+		var failErr *auth.AuthFailureError
+		if errors.As(err, &failErr) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"ok":                 false,
+				"remaining_attempts": failErr.RemainingAttempts,
+				"max_attempts":       failErr.MaxAttempts,
+				"error":              failErr.Error(),
+			})
+			return
+		}
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.CookieName,
+		Value:    sess.Token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   cfg.SessionTTLHours * 3600,
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"username":            sess.Username,
+		"using_temp_password": s.cfgMgr.Public().UsingTempPW,
+	})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(auth.CookieName); err == nil && c.Value != "" {
+		s.guard.DestroySession(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.CookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAuthSecurity(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.guard.Summary())
+}
+
+func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewUsername     string `json:"new_username"`
+		NewPassword     string `json:"new_password"`
+		MaxRetry        *int   `json:"max_retry"`
+		BanMinutes      *int   `json:"ban_minutes"`
+		Persist         bool   `json:"persist"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求参数无效")
+		return
+	}
+
+	cfg := s.cfgMgr.Get()
+	clientIP := s.guard.ExtractClientIP(r)
+
+	// Verify current password using brute-force Guard first
+	if _, err := s.guard.Authenticate(r.Context(), clientIP, cfg.AuthUsername, req.CurrentPassword, false); err != nil {
+		writeError(w, http.StatusUnauthorized, "当前原密码验证失败: "+err.Error())
+		return
+	}
+
+	if req.NewPassword != "" {
+		if len(req.NewPassword) < 8 {
+			writeError(w, http.StatusBadRequest, "新密码长度至少需要 8 位字符")
+			return
+		}
+		targetUser := strings.TrimSpace(req.NewUsername)
+		if targetUser == "" {
+			targetUser = cfg.AuthUsername
+		}
+		if err := s.cfgMgr.UpdateCredentials(targetUser, req.NewPassword, req.Persist); err != nil {
+			writeError(w, http.StatusInternalServerError, "保存新凭据失败: "+err.Error())
+			return
+		}
+		var keepTok string
+		if c, err := r.Cookie(auth.CookieName); err == nil {
+			keepTok = c.Value
+		}
+		s.guard.InvalidateOtherSessions(keepTok, targetUser, clientIP)
+	}
+
+	if req.MaxRetry != nil || req.BanMinutes != nil {
+		_, err := s.cfgMgr.Update(config.UpdatePatch{
+			AuthMaxRetry:   req.MaxRetry,
+			AuthBanMinutes: req.BanMinutes,
+			Persist:        req.Persist,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "更新防爆破策略失败: "+err.Error())
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "账号密码与安全策略已更新",
+		"summary": s.guard.Summary(),
+	})
+}
+
+func (s *Server) handleAuthUnlockIP(w http.ResponseWriter, r *http.Request) {
+	ip := strings.TrimSpace(r.URL.Query().Get("ip"))
+	if ip == "" {
+		writeError(w, http.StatusBadRequest, "请指定要解锁的 IP")
+		return
+	}
+	operatorIP := s.guard.ExtractClientIP(r)
+	s.guard.UnlockIP(ip, operatorIP)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": fmt.Sprintf("已解除 IP %s 的登录锁定", ip),
+		"summary": s.guard.Summary(),
 	})
 }
 
@@ -113,7 +389,7 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 		filename := fmt.Sprintf("crowdsec-decisions-%s.csv", time.Now().Format("20060102-150405"))
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-		_, _ = w.Write([]byte("\xEF\xBB\xBF")) // UTF-8 BOM for Excel compatibility
+		_, _ = w.Write([]byte("\xEF\xBB\xBF"))
 		cw := csv.NewWriter(w)
 		_ = cw.Write([]string{"ID", "IP/Range", "Scope", "Type", "Origin", "Scenario", "Country", "ASN", "Remaining", "Until"})
 		for _, d := range res.Items {
@@ -238,7 +514,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	ch, history, unsubscribe := s.engine.SubscribeSSE()
 	defer unsubscribe()
 
-	// Send initial recent stream activity history
 	if histBytes, err := json.Marshal(history); err == nil {
 		fmt.Fprintf(w, "event: history\ndata: %s\n\n", histBytes)
 		flusher.Flush()

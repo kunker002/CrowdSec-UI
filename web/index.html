@@ -11,6 +11,49 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <!-- Authentication Login Gate -->
+  <section id="login-screen" class="login-screen" hidden aria-label="控制台管理员身份认证">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="m9 12 2 2 4-4"></path>
+          </svg>
+        </div>
+        <div>
+          <h2>CrowdSec 防御控制台</h2>
+          <p class="login-sub">请输入管理员凭据以解锁控制台</p>
+        </div>
+      </div>
+
+      <div id="login-alert-box" class="login-alert" hidden></div>
+
+      <form id="login-form" style="display:flex; flex-direction:column; gap:14px;">
+        <div class="form-field">
+          <label for="login-username">管理员用户名</label>
+          <input id="login-username" type="text" class="input-control mono" value="admin" autocomplete="username" required />
+        </div>
+
+        <div class="form-field">
+          <label for="login-password">登录密码</label>
+          <input id="login-password" type="password" class="input-control mono" placeholder="输入管理员密码" autocomplete="current-password" required />
+        </div>
+
+        <button id="login-submit-btn" type="submit" class="btn btn-primary" style="padding:9px 14px; width:100%;">
+          安全登录
+        </button>
+      </form>
+
+      <div class="login-foot-meta">
+        <span id="login-policy-hint">防爆破保护已启用</span>
+        <span id="login-client-ip" class="mono">IP: --</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Authenticated Dashboard Shell -->
+  <div id="app-shell" class="app-shell" hidden>
   <!-- Notice Banner for Demo / Offline Hints -->
   <div id="demo-banner" class="notice-banner" hidden>
     <div class="notice-banner-left">
@@ -66,6 +109,13 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           数据源
         </button>
+
+        <button id="open-security-btn" type="button" class="btn" title="账号密码与防爆破审计">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span id="security-btn-label">安全</span>
+        </button>
+
+        <button id="logout-btn" type="button" class="btn btn-sm" title="安全退出登录">退出</button>
       </div>
     </div>
   </header>
@@ -440,6 +490,85 @@
       </form>
     </div>
   </div>
+
+  <!-- Modal 4: Account Security & Anti-Brute-Force Audit -->
+  <div id="security-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="security-modal-title">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h2 id="security-modal-title">账号安全与防爆破保护策略</h2>
+        <button type="button" class="btn icon-btn" data-close-modal="security-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="security-form">
+        <div class="modal-body">
+          <div class="security-kpi-row">
+            <div class="security-mini-stat">
+              <span>当前在线会话</span>
+              <strong id="sec-stat-sessions">1</strong>
+            </div>
+            <div class="security-mini-stat">
+              <span>累计拦截失败登录</span>
+              <strong id="sec-stat-fails" style="color:var(--warning);">0</strong>
+            </div>
+            <div class="security-mini-stat">
+              <span>累计触发 IP 封锁</span>
+              <strong id="sec-stat-lockouts" style="color:var(--danger);">0</strong>
+            </div>
+          </div>
+
+          <div id="sec-locked-ips-section" hidden>
+            <div style="font-weight:600; font-size:13px; margin-bottom:6px; color:var(--danger);">当前被防爆破锁定的 IP 列表</div>
+            <div id="sec-locked-ips-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
+
+          <hr style="border:none; border-top:1px solid var(--border-subtle); width:100%; margin:2px 0;" />
+
+          <div style="font-weight:600; font-size:13.5px;">修改管理员凭据 &amp; 防爆破阈值</div>
+
+          <div class="form-field">
+            <label for="sec-current-pw">当前原密码（必填，用于身份二次确认）</label>
+            <input id="sec-current-pw" type="password" class="input-control mono" placeholder="输入当前正在使用的密码" autocomplete="current-password" required />
+          </div>
+
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+            <div class="form-field">
+              <label for="sec-new-user">新管理员用户名</label>
+              <input id="sec-new-user" type="text" class="input-control mono" value="admin" autocomplete="username" />
+            </div>
+            <div class="form-field">
+              <label for="sec-new-pw">新登录密码（留空则仅修改策略，修改需 ≥8 位）</label>
+              <input id="sec-new-pw" type="password" class="input-control mono" placeholder="至少 8 位字符" autocomplete="new-password" />
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+            <div class="form-field">
+              <label for="sec-max-retry">最大连续失败次数 (Max Retry)</label>
+              <input id="sec-max-retry" type="number" min="2" max="50" class="input-control mono" value="5" />
+            </div>
+            <div class="form-field">
+              <label for="sec-ban-minutes">初始封锁时长 (分钟，重复触发指数翻倍)</label>
+              <input id="sec-ban-minutes" type="number" min="1" max="10080" class="input-control mono" value="15" />
+            </div>
+          </div>
+
+          <div class="switch-row">
+            <span style="font-size:12.5px;">加密哈希持久化至 config.json（PBKDF2-HMAC-SHA256，不存明文）</span>
+            <input id="sec-persist-checkbox" type="checkbox" checked style="accent-color:var(--accent-primary);" />
+          </div>
+
+          <div>
+            <div style="font-weight:600; font-size:12.5px; color:var(--text-secondary); margin-bottom:6px;">近期认证与防爆破审计记录</div>
+            <div id="sec-audit-list" class="stream-feed" style="max-height:160px;"></div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="security-modal">关闭</button>
+          <button id="sec-save-btn" type="submit" class="btn btn-primary">保存安全设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  </div><!-- /#app-shell -->
 
   <!-- Toast Container -->
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
