@@ -1,0 +1,15 @@
+[Unit]
+Description=CrowdSec-UI Lightweight Go Console
+After=network.target crowdsec.service
+Wants=crowdsec.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/crowdsec-ui
+ExecStart=/opt/crowdsec-ui/crowdsec-ui -config /opt/crowdsec-ui/config.json
+Restart=on-failure
+RestartSec=5
+Environment=TZ=Asia/Shanghai
+
+[Install]
+WantedBy=multi-user.target

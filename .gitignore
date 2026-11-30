@@ -1,0 +1,18 @@
+# Binaries
+crowdsec-ui
+*.exe
+*.out
+dist/
+bin/
+
+# Local runtime config & secrets
+config.json
+.env
+*.db
+*.db-shm
+*.db-wal
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

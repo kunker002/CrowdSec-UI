@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CrowdSec 防御控制台 — 实时封禁决策与威胁情报中心</title>
+  <meta name="description" content="基于 Go 构建的轻量级 CrowdSec LAPI 实时封禁决策管理、增量流推送与 SQLite 历史攻击告警监控控制台。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Notice Banner for Demo / Offline Hints -->
+  <div id="demo-banner" class="notice-banner" hidden>
+    <div class="notice-banner-left">
+      <span class="notice-dot"></span>
+      <span id="demo-banner-text">当前处于模拟演练数据模式。</span>
+    </div>
+    <button id="banner-open-settings-btn" type="button" class="btn btn-sm">配置真实 LAPI / SQLite</button>
+  </div>
+
+  <!-- Sticky Header -->
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="m9 12 2 2 4-4"></path>
+          </svg>
+        </div>
+        <div class="brand-titles">
+          <h1>CrowdSec 防御控制台</h1>
+          <div class="brand-sub">
+            <span id="conn-status-badge" class="status-badge">
+              <span class="pulse-dot"></span>
+              <span id="conn-status-text">连接检测中...</span>
+            </span>
+            <span id="sqlite-status-text" class="mono">SQLite: --</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <form id="quick-probe-form" class="ip-probe-form" autocomplete="off">
+          <input id="quick-probe-input" type="text" placeholder="探测 IP 状态 (如 45.148.10.46)" aria-label="探测 IP 是否封禁" />
+          <button id="quick-probe-btn" type="submit" class="btn btn-sm">诊断</button>
+        </form>
+
+        <button id="open-ban-modal-btn" type="button" class="btn btn-primary">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+          手动封禁
+        </button>
+
+        <button id="force-sync-btn" type="button" class="btn" title="立即执行增量同步 (按住 Shift 点击执行全量重同步)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          同步
+        </button>
+
+        <button id="theme-toggle-btn" type="button" class="btn icon-btn" title="切换深色 / 浅色主题" aria-label="切换深色或浅色主题">
+          <svg id="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        </button>
+
+        <button id="open-settings-btn" type="button" class="btn" title="配置 LAPI 与 SQLite 数据源">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          数据源
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-container">
+    <!-- KPI Telemetry Strip -->
+    <section class="kpi-grid" aria-label="核心安全防御指标">
+      <div class="kpi-card">
+        <div class="kpi-header">
+          <span>当前生效封禁总数</span>
+          <span class="kpi-tag mono" id="kpi-expiring-tag">1h内到期: 0</span>
+        </div>
+        <div class="kpi-value" id="kpi-total-active">--</div>
+        <div class="ratio-bar" title="本地拦截 vs CAPI 云端黑名单占比">
+          <div id="ratio-local" class="ratio-seg-local" style="width: 10%"></div>
+          <div id="ratio-capi" class="ratio-seg-capi" style="width: 90%"></div>
+        </div>
+        <div class="kpi-foot">
+          <span id="kpi-ratio-label">本地 --% · 云端 --%</span>
+          <span class="mono" id="kpi-last-sync">--:--:--</span>
+        </div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-header">
+          <span>本机实时拦截 (origin != CAPI)</span>
+          <span class="kpi-tag danger">重点关注</span>
+        </div>
+        <div class="kpi-value" id="kpi-local-active">--</div>
+        <div class="kpi-foot">
+          <span id="kpi-local-breakdown">自动识别: -- · 手动 cscli: --</span>
+        </div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-header">
+          <span>全球威胁黑名单 (CAPI)</span>
+          <span class="kpi-tag warning">云端同步</span>
+        </div>
+        <div class="kpi-value" id="kpi-capi-active">--</div>
+        <div class="kpi-foot">
+          <span>CrowdSec 社区协同防御库</span>
+        </div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-header">
+          <span>历史攻击告警 & 实时流增量</span>
+          <span class="kpi-tag info" id="kpi-sse-tag">SSE 实时流</span>
+        </div>
+        <div class="kpi-value" id="kpi-alerts-24h">--</div>
+        <div class="kpi-foot">
+          <span id="kpi-alerts-total">累计告警: --</span>
+          <span class="mono" id="kpi-stream-deltas">+0 / -0</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Primary Workspace Navigation -->
+    <div class="view-nav">
+      <nav class="nav-tabs" aria-label="控制台功能视图">
+        <button id="tab-btn-decisions" type="button" class="nav-tab active" data-view="decisions">
+          实时封禁决策
+          <span id="nav-count-decisions" class="tab-pill-count">0</span>
+        </button>
+        <button id="tab-btn-alerts" type="button" class="nav-tab" data-view="alerts">
+          历史攻击告警 (SQLite)
+          <span id="nav-count-alerts" class="tab-pill-count">0</span>
+        </button>
+        <button id="tab-btn-analytics" type="button" class="nav-tab" data-view="analytics">
+          威胁态势 & 增量流监控
+          <span id="nav-count-events" class="tab-pill-count">LIVE</span>
+        </button>
+      </nav>
+
+      <div class="stream-meta">
+        <span id="stream-ticker-summary">等待增量流事件...</span>
+      </div>
+    </div>
+
+    <!-- VIEW 1: Active Decisions -->
+    <section id="view-decisions" class="panel" aria-label="实时封禁决策列表">
+      <div class="toolbar">
+        <div class="segmented-group" role="tablist" aria-label="封禁来源快速分流">
+          <button id="scope-tab-local" type="button" class="seg-btn active" data-scope="local">
+            本地实时拦截
+            <span id="scope-count-local" class="seg-count">0</span>
+          </button>
+          <button id="scope-tab-capi" type="button" class="seg-btn" data-scope="capi">
+            云端黑名单 (CAPI)
+            <span id="scope-count-capi" class="seg-count">0</span>
+          </button>
+          <button id="scope-tab-all" type="button" class="seg-btn" data-scope="all">
+            全部记录
+            <span id="scope-count-all" class="seg-count">0</span>
+          </button>
+        </div>
+
+        <div class="filter-controls">
+          <input id="decision-search-input" type="search" class="input-control search-input" placeholder="搜索 IP / 网段 / 触发规则 / 国家 / ASN..." />
+
+          <select id="decision-origin-select" class="select-control" aria-label="按来源过滤">
+            <option value="">全部来源 (Origin)</option>
+            <option value="crowdsec">crowdsec (本地引擎)</option>
+            <option value="cscli">cscli (手动封禁)</option>
+            <option value="lists">lists (订阅名单)</option>
+            <option value="CAPI">CAPI (云端黑名单)</option>
+          </select>
+
+          <select id="decision-type-select" class="select-control" aria-label="按动作过滤">
+            <option value="">全部动作</option>
+            <option value="ban">ban (阻断)</option>
+            <option value="captcha">captcha (验证)</option>
+          </select>
+
+          <select id="decision-sort-select" class="select-control" aria-label="排序方式">
+            <option value="local_first">排序: 本地拦截优先</option>
+            <option value="id_desc">排序: 最新封禁 ID</option>
+            <option value="remaining_desc">排序: 剩余时长最长</option>
+            <option value="remaining_asc">排序: 即将到期优先</option>
+            <option value="ip_asc">排序: IP 字典序</option>
+          </select>
+
+          <button id="export-csv-btn" type="button" class="btn btn-sm" title="导出当前筛选结果为 CSV">导出 CSV</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>攻击源 IP / 网段</th>
+              <th>来源 (Origin)</th>
+              <th>触发规则 / 原因 (Scenario)</th>
+              <th>归属地 / 机房运营商</th>
+              <th>动作</th>
+              <th>剩余封禁时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="decisions-tbody">
+            <tr><td colspan="8" class="empty-state">正在加载封禁决策...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-footer">
+        <div id="decisions-page-info">共 0 条记录</div>
+        <div class="pagination-btns">
+          <select id="decisions-pagesize-select" class="select-control" aria-label="每页显示条数">
+            <option value="25">25 条/页</option>
+            <option value="50">50 条/页</option>
+            <option value="100">100 条/页</option>
+          </select>
+          <button id="decisions-prev-btn" type="button" class="btn btn-sm">上一页</button>
+          <span id="decisions-page-num" class="mono">1 / 1</span>
+          <button id="decisions-next-btn" type="button" class="btn btn-sm">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: SQLite Alerts History -->
+    <section id="view-alerts" class="panel" hidden aria-label="SQLite 历史攻击告警日志">
+      <div class="toolbar">
+        <div style="display:flex; align-items:center; gap:8px;">
+          <strong style="font-size:13.5px;">SQLite 历史攻击告警日志 (alerts 表)</strong>
+          <span id="alerts-source-tag" class="kpi-tag mono">source: --</span>
+        </div>
+
+        <div class="filter-controls">
+          <input id="alerts-search-input" type="search" class="input-control search-input" placeholder="搜索攻击 IP / 场景 / Payload 消息 / ASN..." />
+          <input id="alerts-country-input" type="text" class="input-control mono" style="width:110px;" placeholder="国家如 CN/NL" maxlength="4" />
+          <button id="alerts-refresh-btn" type="button" class="btn btn-sm">刷新日志</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>发生时间</th>
+              <th>攻击源 IP</th>
+              <th>国家 / ASN 机房</th>
+              <th>触发规则 (Scenario)</th>
+              <th>事件数</th>
+              <th>告警详情 (Payload / Message)</th>
+              <th>当前状态 & 操作</th>
+            </tr>
+          </thead>
+          <tbody id="alerts-tbody">
+            <tr><td colspan="8" class="empty-state">正在读取历史攻击告警...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-footer">
+        <div id="alerts-page-info">共 0 条历史告警</div>
+        <div class="pagination-btns">
+          <button id="alerts-prev-btn" type="button" class="btn btn-sm">上一页</button>
+          <span id="alerts-page-num" class="mono">1 / 1</span>
+          <button id="alerts-next-btn" type="button" class="btn btn-sm">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: Threat Analytics & Real-Time Stream Feed -->
+    <section id="view-analytics" hidden aria-label="威胁态势与实时增量流">
+      <div class="analytics-grid">
+        <div style="display:flex; flex-direction:column; gap:16px;">
+          <div class="sub-panel">
+            <div class="sub-panel-head">
+              <h2>本地主机高频触发场景 (origin != CAPI)</h2>
+              <span class="kpi-tag danger">Top Scenarios</span>
+            </div>
+            <div id="chart-local-scenarios" class="bar-list"></div>
+          </div>
+
+          <div class="sub-panel">
+            <div class="sub-panel-head">
+              <h2>攻击来源国家/地区分布 & 高危机房 ASN</h2>
+              <span class="kpi-tag info">GeoIP / ASN</span>
+            </div>
+            <div id="chart-countries" class="bar-list"></div>
+            <hr style="border:none; border-top:1px solid var(--border-subtle); width:100%; margin:4px 0;" />
+            <div id="chart-asns" class="bar-list"></div>
+          </div>
+        </div>
+
+        <div style="display:flex; flex-direction:column; gap:16px;">
+          <div class="sub-panel">
+            <div class="sub-panel-head">
+              <h2>/v1/decisions/stream 实时增量同步流</h2>
+              <div style="display:flex; gap:6px;">
+                <button id="full-resync-btn" type="button" class="btn btn-sm">全量基线重同步 (startup=true)</button>
+              </div>
+            </div>
+            <div id="stream-feed-list" class="stream-feed">
+              <div class="empty-state">等待增量流事件推送...</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal 1: Manual Ban -->
+  <div id="ban-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="ban-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="ban-modal-title">手动添加封禁决策</h2>
+        <button type="button" class="btn icon-btn" data-close-modal="ban-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="ban-form">
+        <div class="modal-body">
+          <div class="form-field">
+            <label for="ban-ip-input">目标 IP 或 CIDR 网段</label>
+            <input id="ban-ip-input" type="text" class="input-control mono" placeholder="例如 45.148.10.46 或 103.152.220.0/24" required />
+          </div>
+
+          <div class="form-field">
+            <label for="ban-duration-input">封禁时长 (Duration)</label>
+            <input id="ban-duration-input" type="text" class="input-control mono" value="24h" required />
+            <div class="preset-chips" id="ban-duration-presets">
+              <button type="button" class="preset-chip" data-dur="1h">1h</button>
+              <button type="button" class="preset-chip" data-dur="4h">4h</button>
+              <button type="button" class="preset-chip active" data-dur="24h">24h</button>
+              <button type="button" class="preset-chip" data-dur="7d">7d</button>
+              <button type="button" class="preset-chip" data-dur="30d">30d</button>
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label for="ban-type-select">执行动作 (Type)</label>
+            <select id="ban-type-select" class="select-control">
+              <option value="ban">ban — 全端口/防火墙阻断</option>
+              <option value="captcha">captcha — Web 验证码质询</option>
+            </select>
+          </div>
+
+          <div class="form-field">
+            <label for="ban-reason-input">触发原因 / 备注标签 (Scenario)</label>
+            <input id="ban-reason-input" type="text" class="input-control" value="manual/console-ban" placeholder="例如 ssh brute-force / manual-block" />
+            <span class="form-hint">生产环境下通过本机 cscli decisions add 安全写入 LAPI；演示模式下即时生效。</span>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="ban-modal">取消</button>
+          <button id="ban-submit-btn" type="submit" class="btn btn-danger">确认封禁</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal 2: IP Threat Inspector -->
+  <div id="ip-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="ip-modal-title">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h2 id="ip-modal-title">IP 威胁状态诊断</h2>
+        <button type="button" class="btn icon-btn" data-close-modal="ip-modal" aria-label="关闭">✕</button>
+      </div>
+      <div id="ip-modal-body" class="modal-body">
+        <div class="empty-state">正在查询...</div>
+      </div>
+      <div class="modal-foot" id="ip-modal-foot">
+        <button type="button" class="btn" data-close-modal="ip-modal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3: Data Source & Connection Settings -->
+  <div id="settings-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h2 id="settings-modal-title">CrowdSec 数据源与连接配置</h2>
+        <button type="button" class="btn icon-btn" data-close-modal="settings-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="settings-form">
+        <div class="modal-body">
+          <div class="switch-row">
+            <div>
+              <div style="font-weight:600; font-size:13.5px;">模拟演练模式 (Demo Simulator)</div>
+              <div class="form-hint">无本地 CrowdSec 环境时可体验完整增量流与解封/封禁闭环；连接真实环境请关闭此项。</div>
+            </div>
+            <input id="cfg-demo-checkbox" type="checkbox" style="width:18px; height:18px; accent-color:var(--accent-primary);" />
+          </div>
+
+          <div class="form-field">
+            <label for="cfg-lapi-url">CrowdSec Local API (LAPI) 地址</label>
+            <input id="cfg-lapi-url" type="text" class="input-control mono" placeholder="http://127.0.0.1:9180/v1" required />
+          </div>
+
+          <div class="form-field">
+            <label for="cfg-api-key">Bouncer X-Api-Key</label>
+            <input id="cfg-api-key" type="password" class="input-control mono" placeholder="输入 X-Api-Key (留空保持原密钥不变)" autocomplete="off" />
+            <span id="cfg-key-hint" class="form-hint">请求头将自动携带 X-Api-Key 进行认证。</span>
+          </div>
+
+          <div class="form-field">
+            <label for="cfg-sqlite-path">本地 SQLite 数据库路径 (可选，用于读取 alerts 攻击详情与归属地)</label>
+            <input id="cfg-sqlite-path" type="text" class="input-control mono" placeholder="/var/lib/crowdsec/data/crowdsec.db" />
+            <span class="form-hint">采用只读模式 (mode=ro &amp; query_only) 打开，绝不阻塞 CrowdSec 主进程写入。</span>
+          </div>
+
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+            <div class="form-field">
+              <label for="cfg-interval">流式增量轮询间隔 (秒)</label>
+              <input id="cfg-interval" type="number" min="2" max="3600" class="input-control mono" value="5" />
+            </div>
+            <div class="form-field">
+              <label for="cfg-cscli-checkbox">本机 cscli 辅助写权限</label>
+              <label class="switch-row" style="padding:6px 10px; cursor:pointer;">
+                <span style="font-size:12.5px;">启用 cscli 封禁/解封回退</span>
+                <input id="cfg-cscli-checkbox" type="checkbox" checked style="accent-color:var(--accent-primary);" />
+              </label>
+            </div>
+          </div>
+
+          <div class="switch-row">
+            <span style="font-size:12.5px;">保存至本地配置文件 (config.json，权限 0600)</span>
+            <input id="cfg-persist-checkbox" type="checkbox" checked style="accent-color:var(--accent-primary);" />
+          </div>
+
+          <div id="cfg-test-result" class="test-result-box" hidden></div>
+        </div>
+        <div class="modal-foot">
+          <button id="cfg-test-btn" type="button" class="btn">测试连通性</button>
+          <button type="button" class="btn" data-close-modal="settings-modal">取消</button>
+          <button id="cfg-save-btn" type="submit" class="btn btn-primary">保存并立即生效</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

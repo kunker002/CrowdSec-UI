@@ -1,0 +1,10 @@
+{
+  "listen_addr": ":8088",
+  "lapi_url": "http://127.0.0.1:9180/v1",
+  "api_key": "YOUR_CROWDSEC_BOUNCER_API_KEY",
+  "sqlite_path": "/var/lib/crowdsec/data/crowdsec.db",
+  "stream_interval_sec": 5,
+  "enable_cscli": true,
+  "demo_mode": false,
+  "auto_demo": true
+}

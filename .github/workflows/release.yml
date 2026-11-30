@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "手动构建版本号标识 (例如 v0.1.0)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-binaries:
+    name: Build Release Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests before packaging
+        run: |
+          go vet ./...
+          CGO_ENABLED=0 go test -v ./...
+
+      - name: Cross-compile multi-platform archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
+            VERSION="${{ inputs.tag }}"
+          fi
+
+          mkdir -p dist
+
+          TARGETS=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE_DIR="dist/crowdsec-ui_${VERSION}_${GOOS}_${GOARCH}"
+            mkdir -p "${STAGE_DIR}"
+
+            BIN_NAME="crowdsec-ui"
+            if [[ "${GOOS}" == "windows" ]]; then
+              BIN_NAME="crowdsec-ui.exe"
+            fi
+
+            echo "==> Building ${GOOS}/${GOARCH} (${VERSION})..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
+              -o "${STAGE_DIR}/${BIN_NAME}" .
+
+            cp README.md LICENSE config.example.json "${STAGE_DIR}/"
+            if [[ "${GOOS}" == "linux" ]]; then
+              cp -r systemd "${STAGE_DIR}/"
+            fi
+
+            if [[ "${GOOS}" == "windows" ]]; then
+              (cd dist && zip -rq "crowdsec-ui_${VERSION}_${GOOS}_${GOARCH}.zip" "crowdsec-ui_${VERSION}_${GOOS}_${GOARCH}")
+            else
+              tar -C dist -czf "dist/crowdsec-ui_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "crowdsec-ui_${VERSION}_${GOOS}_${GOARCH}"
+            fi
+            rm -rf "${STAGE_DIR}"
+          done
+
+          (cd dist && sha256sum * > checksums.txt)
+          ls -lh dist/
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "CrowdSec-UI ${TAG}" \
+              --generate-notes
+          fi
+
+  docker-ghcr:
+    name: Build & Push Docker Image (GHCR)
+    needs: build-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

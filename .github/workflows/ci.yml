@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Test & Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            run_tests: true
+          - goos: linux
+            goarch: arm64
+            run_tests: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet & unit tests
+        if: matrix.run_tests
+        run: |
+          go vet ./...
+          CGO_ENABLED=0 go test -v ./...
+
+      - name: Build static binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build -trimpath -ldflags="-s -w -X main.Version=${GITHUB_SHA::7}" -o crowdsec-ui-${{ matrix.goos }}-${{ matrix.goarch }} .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crowdsec-ui-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: crowdsec-ui-${{ matrix.goos }}-${{ matrix.goarch }}
+          retention-days: 7
