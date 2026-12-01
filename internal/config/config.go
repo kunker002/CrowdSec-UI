@@ -6,8 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
+	"net/netip"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +31,7 @@ type Config struct {
 	EnableCSCLI    bool   `json:"enable_cscli"`
 	DemoMode       bool   `json:"demo_mode"`
 	AutoDemo       bool   `json:"auto_demo"`
+	LockConfig     bool   `json:"lock_config"`
 
 	// Authentication & Anti-Brute-Force settings
 	AuthEnabled     bool   `json:"auth_enabled"`
@@ -39,7 +45,7 @@ type Config struct {
 	AuthToken       string `json:"auth_token,omitempty"`
 
 	ConfigFile      string `json:"-"`
-	GeneratedInitPW string `json:"-"` // non-empty only when a random initial password was generated at startup
+	GeneratedInitPW string `json:"-"`
 }
 
 // PublicConfig is safe to return to the frontend (masks secrets).
@@ -53,6 +59,7 @@ type PublicConfig struct {
 	EnableCSCLI     bool   `json:"enable_cscli"`
 	DemoMode        bool   `json:"demo_mode"`
 	AutoDemo        bool   `json:"auto_demo"`
+	LockConfig      bool   `json:"lock_config"`
 	AuthEnabled     bool   `json:"auth_enabled"`
 	AuthUsername    string `json:"auth_username"`
 	AuthMaxRetry    int    `json:"auth_max_retry"`
@@ -68,6 +75,10 @@ type Manager struct {
 	cfg Config
 }
 
+func NewManager(cfg Config) *Manager {
+	return &Manager{cfg: cfg}
+}
+
 func Default() Config {
 	return Config{
 		ListenAddr:      ":8088",
@@ -78,6 +89,7 @@ func Default() Config {
 		EnableCSCLI:     true,
 		DemoMode:        false,
 		AutoDemo:        true,
+		LockConfig:      false,
 		AuthEnabled:     true,
 		AuthUsername:    "admin",
 		AuthMaxRetry:    5,
@@ -100,6 +112,7 @@ func Load() *Manager {
 	cscliFlag := flag.Bool("enable-cscli", envBool("CROWDSEC_ENABLE_CSCLI", true), "当 LAPI Key 仅只读时允许调用本机 cscli 执行封禁/解封")
 	demoFlag := flag.Bool("demo", envBool("CROWDSEC_DEMO", false), "强制开启模拟演示数据模式")
 	autoDemoFlag := flag.Bool("auto-demo", envBool("CROWDSEC_AUTO_DEMO", true), "当 LAPI 与 SQLite 均不可达时自动启用演示数据")
+	lockCfgFlag := flag.Bool("lock-config", envBool("CROWDSEC_UI_LOCK_CONFIG", false), "禁止通过 Web 界面修改 LAPI 地址与 SQLite 路径")
 
 	authEnabledFlag := envOr("CROWDSEC_UI_AUTH_ENABLED", "")
 	enableAuthCLI := flag.Bool("auth", true, "启用控制台账号密码登录保护 (默认开启，可用 -auth=false 关闭)")
@@ -139,8 +152,10 @@ func Load() *Manager {
 		cfg.DemoMode = true
 	}
 	cfg.AutoDemo = *autoDemoFlag
+	if *lockCfgFlag {
+		cfg.LockConfig = true
+	}
 
-	// Apply auth overrides
 	flagExplicitAuth := false
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "auth" {
@@ -148,6 +163,9 @@ func Load() *Manager {
 		}
 		if f.Name == "trust-proxy" {
 			cfg.TrustProxy = *trustProxyFlag
+		}
+		if f.Name == "lock-config" {
+			cfg.LockConfig = *lockCfgFlag
 		}
 	})
 	if flagExplicitAuth {
@@ -183,7 +201,6 @@ func Load() *Manager {
 		cfg.AuthToken = *authFlag
 	}
 
-	// Set password from CLI/env if supplied; otherwise ensure a password hash exists when AuthEnabled is true.
 	if *passFlag != "" {
 		salt, hash, err := HashPassword(*passFlag)
 		if err == nil {
@@ -204,7 +221,11 @@ func Load() *Manager {
 	if cfg.StreamInterval < 2 {
 		cfg.StreamInterval = 2
 	}
-	cfg.LAPIURL = NormalizeLAPIURL(cfg.LAPIURL)
+	if norm, err := ValidateLAPIURL(cfg.LAPIURL); err == nil {
+		cfg.LAPIURL = norm
+	} else {
+		cfg.LAPIURL = "http://127.0.0.1:9180/v1"
+	}
 
 	return &Manager{cfg: cfg}
 }
@@ -222,7 +243,7 @@ func HashPassword(plain string) (saltHex string, hashHex string, err error) {
 	return hex.EncodeToString(salt), hex.EncodeToString(dk), nil
 }
 
-// VerifyPasswordHash computes PBKDF2-HMAC-SHA256 using the stored hex salt and returns raw derived bytes.
+// DerivePasswordWithSalt computes PBKDF2-HMAC-SHA256 using the stored hex salt and returns raw derived bytes.
 func DerivePasswordWithSalt(plain, saltHex string) ([]byte, error) {
 	salt, err := hex.DecodeString(saltHex)
 	if err != nil {
@@ -242,19 +263,76 @@ func generateRandomPassword(length int) string {
 	return string(out)
 }
 
+// ValidateLAPIURL normalizes and validates LAPI URL, blocking SSRF to cloud metadata endpoints or invalid schemes.
+func ValidateLAPIURL(raw string) (string, error) {
+	uStr := strings.TrimSpace(raw)
+	uStr = strings.TrimRight(uStr, "/")
+	if uStr == "" {
+		return "http://127.0.0.1:9180/v1", nil
+	}
+	if !strings.Contains(uStr, "://") {
+		uStr = "http://" + uStr
+	}
+	parsed, err := url.Parse(uStr)
+	if err != nil {
+		return "", fmt.Errorf("无效的 URL 格式: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("LAPI URL 仅允许 http 或 https 协议")
+	}
+	if parsed.User != nil {
+		return "", errors.New("LAPI URL 不允许包含认证用户信息")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("LAPI URL 不允许包含查询参数或锚点")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", errors.New("LAPI URL 缺少主机名")
+	}
+	if host == "metadata.google.internal" || host == "metadata" || host == "instance-data" {
+		return "", errors.New("禁止将 LAPI 指向云实例元数据服务地址")
+	}
+	if addr, aErr := netip.ParseAddr(host); aErr == nil {
+		unmapped := addr.Unmap()
+		// Block AWS/GCP/Azure/Alibaba link-local metadata 169.254.0.0/16 & fd00:ec2::254
+		if unmapped.IsLinkLocalUnicast() || unmapped.String() == "fd00:ec2::254" || unmapped.String() == "100.100.100.200" {
+			return "", errors.New("禁止将 LAPI 指向云元数据或链路本地地址")
+		}
+	}
+	if !strings.HasSuffix(parsed.Path, "/v1") {
+		parsed.Path = strings.TrimRight(parsed.Path, "/") + "/v1"
+	}
+	return parsed.String(), nil
+}
+
+// NormalizeLAPIURL preserves backwards compatibility, returning default on invalid input.
 func NormalizeLAPIURL(raw string) string {
-	u := strings.TrimSpace(raw)
-	u = strings.TrimRight(u, "/")
-	if u == "" {
+	norm, err := ValidateLAPIURL(raw)
+	if err != nil {
 		return "http://127.0.0.1:9180/v1"
 	}
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		u = "http://" + u
+	return norm
+}
+
+// ValidateSQLitePath ensures SQLite path does not target special pseudo-filesystems and has a valid database extension.
+func ValidateSQLitePath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", nil
 	}
-	if !strings.HasSuffix(u, "/v1") {
-		u = u + "/v1"
+	cleaned := filepath.Clean(p)
+	for _, forbiddenPrefix := range []string{"/proc/", "/sys/", "/dev/"} {
+		if strings.HasPrefix(cleaned+"/", forbiddenPrefix) {
+			return "", errors.New("禁止访问系统特殊设备目录")
+		}
 	}
-	return u
+	ext := strings.ToLower(filepath.Ext(cleaned))
+	if ext != ".db" && ext != ".sqlite" && ext != ".sqlite3" {
+		return "", errors.New("SQLite 数据库文件必须以 .db / .sqlite / .sqlite3 结尾")
+	}
+	return cleaned, nil
 }
 
 func (m *Manager) Get() Config {
@@ -276,6 +354,7 @@ func (m *Manager) Public() PublicConfig {
 		EnableCSCLI:     m.cfg.EnableCSCLI,
 		DemoMode:        m.cfg.DemoMode,
 		AutoDemo:        m.cfg.AutoDemo,
+		LockConfig:      m.cfg.LockConfig,
 		AuthEnabled:     m.cfg.AuthEnabled,
 		AuthUsername:    m.cfg.AuthUsername,
 		AuthMaxRetry:    m.cfg.AuthMaxRetry,
@@ -302,18 +381,46 @@ func (m *Manager) Update(patch UpdatePatch) (Config, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if patch.LAPIURL != nil {
-		m.cfg.LAPIURL = NormalizeLAPIURL(*patch.LAPIURL)
-	}
+	var newAPIKeyProvided bool
+	var candidateKey string
 	if patch.APIKey != nil {
 		trimmed := strings.TrimSpace(*patch.APIKey)
 		if !strings.Contains(trimmed, "••••") {
-			m.cfg.APIKey = trimmed
+			newAPIKeyProvided = true
+			candidateKey = trimmed
 		}
 	}
-	if patch.SQLitePath != nil {
-		m.cfg.SQLitePath = strings.TrimSpace(*patch.SQLitePath)
+
+	if patch.LAPIURL != nil {
+		validatedURL, err := ValidateLAPIURL(*patch.LAPIURL)
+		if err != nil {
+			return m.cfg, err
+		}
+		if m.cfg.LockConfig && m.cfg.LAPIURL != "" && validatedURL != m.cfg.LAPIURL {
+			return m.cfg, errors.New("当前已开启 -lock-config 配置锁定，禁止在线修改 LAPI 地址")
+		}
+		// Prevent stored APIKey from being silently redirected to a different LAPI host!
+		if m.cfg.LAPIURL != "" && !sameURLOrigin(m.cfg.LAPIURL, validatedURL) && m.cfg.APIKey != "" && !newAPIKeyProvided {
+			return m.cfg, errors.New("修改 LAPI 主机地址时必须同时重新输入对应的 X-Api-Key，以防已存密钥泄露")
+		}
+		m.cfg.LAPIURL = validatedURL
 	}
+
+	if newAPIKeyProvided {
+		m.cfg.APIKey = candidateKey
+	}
+
+	if patch.SQLitePath != nil {
+		validatedDB, err := ValidateSQLitePath(*patch.SQLitePath)
+		if err != nil {
+			return m.cfg, err
+		}
+		if m.cfg.LockConfig && m.cfg.SQLitePath != "" && validatedDB != m.cfg.SQLitePath {
+			return m.cfg, errors.New("当前已开启 -lock-config 配置锁定，禁止在线修改 SQLite 路径")
+		}
+		m.cfg.SQLitePath = validatedDB
+	}
+
 	if patch.StreamInterval != nil && *patch.StreamInterval >= 2 && *patch.StreamInterval <= 3600 {
 		m.cfg.StreamInterval = *patch.StreamInterval
 	}
@@ -337,6 +444,15 @@ func (m *Manager) Update(patch UpdatePatch) (Config, error) {
 		}
 	}
 	return m.cfg, nil
+}
+
+func sameURLOrigin(a, b string) bool {
+	ua, err1 := url.Parse(a)
+	ub, err2 := url.Parse(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 // UpdateCredentials updates username and PBKDF2 password hash, optionally persisting to config.json.

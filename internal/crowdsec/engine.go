@@ -358,10 +358,16 @@ func (e *Engine) pushEventHistoryLocked(ev StreamEvent) {
 	}
 }
 
+const maxSSEClients = 64
+
 // SubscribeSSE registers a client channel for real-time stream deltas.
-func (e *Engine) SubscribeSSE() (chan StreamEvent, []StreamEvent, func()) {
-	ch := make(chan StreamEvent, 16)
+func (e *Engine) SubscribeSSE() (chan StreamEvent, []StreamEvent, func(), error) {
 	e.subsMu.Lock()
+	if len(e.subscribers) >= maxSSEClients {
+		e.subsMu.Unlock()
+		return nil, nil, nil, fmt.Errorf("实时流并发订阅数已达上限 (%d)", maxSSEClients)
+	}
+	ch := make(chan StreamEvent, 16)
 	e.subscribers[ch] = struct{}{}
 	e.subsMu.Unlock()
 
@@ -377,7 +383,7 @@ func (e *Engine) SubscribeSSE() (chan StreamEvent, []StreamEvent, func()) {
 		}
 		e.subsMu.Unlock()
 	}
-	return ch, history, unsubscribe
+	return ch, history, unsubscribe, nil
 }
 
 func (e *Engine) broadcast(ev StreamEvent) {
@@ -852,45 +858,77 @@ func (e *Engine) QueryAlerts(ctx context.Context, q AlertQuery) (*AlertPage, err
 
 // TestConnection tests candidate LAPI & SQLite parameters before or during configuration save.
 func (e *Engine) TestConnection(ctx context.Context, lapiURL, apiKey, sqlitePath string) map[string]any {
-	lapiURL = config.NormalizeLAPIURL(lapiURL)
 	cfg := e.cfgMgr.Get()
-	if apiKey == "" || strings.Contains(apiKey, "••••") {
-		apiKey = cfg.APIKey
+	out := map[string]any{
+		"cscli_ok": HasCSCLI(),
 	}
 
-	out := map[string]any{
-		"lapi_url":    lapiURL,
-		"sqlite_path": sqlitePath,
+	validatedURL, urlErr := config.ValidateLAPIURL(lapiURL)
+	if urlErr != nil {
+		out["lapi_ok"] = false
+		out["lapi_error"] = urlErr.Error()
+		out["sqlite_ok"] = false
+		out["sqlite_error"] = "已跳过（LAPI URL 校验未通过）"
+		return out
+	}
+	if cfg.LockConfig && cfg.LAPIURL != "" && validatedURL != cfg.LAPIURL {
+		out["lapi_ok"] = false
+		out["lapi_error"] = "已开启 -lock-config 配置锁定，禁止探测其他 LAPI 地址"
+		return out
+	}
+	out["lapi_url"] = validatedURL
+
+	trimmedKey := strings.TrimSpace(apiKey)
+	useStoredKey := trimmedKey == "" || strings.Contains(trimmedKey, "••••")
+	if useStoredKey {
+		// Security check: NEVER attach stored APIKey if target LAPI URL differs from configured LAPI URL!
+		if !strings.EqualFold(validatedURL, cfg.LAPIURL) && cfg.APIKey != "" {
+			out["lapi_ok"] = false
+			out["lapi_error"] = "更改 LAPI 地址测试连通性时，必须手动输入新地址对应的完整 X-Api-Key（防止原密钥外泄）"
+		} else {
+			trimmedKey = cfg.APIKey
+		}
 	}
 
 	tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	list, lat, err := e.lapi.FetchDecisions(tCtx, lapiURL, apiKey, nil)
-	if err != nil {
-		out["lapi_ok"] = false
-		out["lapi_error"] = err.Error()
-	} else {
-		out["lapi_ok"] = true
-		out["lapi_latency_ms"] = lat
-		out["lapi_sample_count"] = len(list)
+	if _, alreadyFailed := out["lapi_ok"]; !alreadyFailed {
+		list, lat, err := e.lapi.FetchDecisions(tCtx, validatedURL, trimmedKey, nil)
+		if err != nil {
+			out["lapi_ok"] = false
+			out["lapi_error"] = err.Error()
+		} else {
+			out["lapi_ok"] = true
+			out["lapi_latency_ms"] = lat
+			out["lapi_sample_count"] = len(list)
+		}
 	}
 
 	if strings.TrimSpace(sqlitePath) != "" {
-		tmpSQL := NewSQLiteReader()
-		defer tmpSQL.Close()
-		if sErr := tmpSQL.Ping(tCtx, sqlitePath); sErr != nil {
+		cleanDB, dbErr := config.ValidateSQLitePath(sqlitePath)
+		if dbErr != nil {
 			out["sqlite_ok"] = false
-			out["sqlite_error"] = sErr.Error()
+			out["sqlite_error"] = dbErr.Error()
+		} else if cfg.LockConfig && cfg.SQLitePath != "" && cleanDB != cfg.SQLitePath {
+			out["sqlite_ok"] = false
+			out["sqlite_error"] = "已开启 -lock-config 配置锁定，禁止探测其他数据库路径"
 		} else {
-			out["sqlite_ok"] = true
+			out["sqlite_path"] = cleanDB
+			tmpSQL := NewSQLiteReader()
+			defer tmpSQL.Close()
+			if sErr := tmpSQL.Ping(tCtx, cleanDB); sErr != nil {
+				out["sqlite_ok"] = false
+				out["sqlite_error"] = "无法打开或验证 CrowdSec SQLite 数据库"
+			} else {
+				out["sqlite_ok"] = true
+			}
 		}
 	} else {
 		out["sqlite_ok"] = false
 		out["sqlite_error"] = "未填写 SQLite 路径"
 	}
 
-	out["cscli_ok"] = HasCSCLI()
 	return out
 }
 

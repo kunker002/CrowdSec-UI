@@ -25,6 +25,15 @@ func NewLAPIClient() *LAPIClient {
 	return &LAPIClient{
 		httpClient: &http.Client{
 			Timeout: 25 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("LAPI 重定向次数过多")
+				}
+				if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme)) {
+					return errors.New("安全策略：拒绝向跨源地址重定向转发 X-Api-Key")
+				}
+				return nil
+			},
 		},
 	}
 }
@@ -57,11 +66,7 @@ func (c *LAPIClient) FetchStream(ctx context.Context, baseURL, apiKey string, st
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 200 {
-			msg = msg[:200] + "..."
-		}
-		return nil, latencyMs, fmt.Errorf("LAPI 返回 HTTP %d: %s", resp.StatusCode, msg)
+		return nil, latencyMs, fmt.Errorf("LAPI 返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 
 	var sr StreamResponse
@@ -119,11 +124,7 @@ func (c *LAPIClient) FetchDecisions(ctx context.Context, baseURL, apiKey string,
 		return nil, latencyMs, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 200 {
-			msg = msg[:200] + "..."
-		}
-		return nil, latencyMs, fmt.Errorf("LAPI 返回 HTTP %d: %s", resp.StatusCode, msg)
+		return nil, latencyMs, fmt.Errorf("LAPI 返回 HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 
 	trimmed := strings.TrimSpace(string(body))
@@ -233,12 +234,7 @@ func AddDecisionViaCSCLI(ctx context.Context, target, duration, reason, actionTy
 	if _, err := ParseCrowdSecDuration(duration); err != nil {
 		return fmt.Errorf("封禁时长格式无效 (示例: 4h, 24h, 7d): %w", err)
 	}
-	if reason == "" {
-		reason = "manual/console-ban"
-	}
-	if len(reason) > 80 {
-		reason = reason[:80]
-	}
+	reason = sanitizeReason(reason)
 	actionType = strings.ToLower(strings.TrimSpace(actionType))
 	if actionType != "ban" && actionType != "captcha" {
 		actionType = "ban"
@@ -249,9 +245,9 @@ func AddDecisionViaCSCLI(ctx context.Context, target, duration, reason, actionTy
 
 	var args []string
 	if strings.Contains(target, "/") {
-		args = []string{"decisions", "add", "--range", target, "--duration", duration, "--reason", reason, "--type", actionType}
+		args = []string{"decisions", "add", "--range", target, "--duration", duration, "--reason=" + reason, "--type", actionType}
 	} else {
-		args = []string{"decisions", "add", "--ip", target, "--duration", duration, "--reason", reason, "--type", actionType}
+		args = []string{"decisions", "add", "--ip", target, "--duration", duration, "--reason=" + reason, "--type", actionType}
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -265,6 +261,24 @@ func AddDecisionViaCSCLI(ctx context.Context, target, duration, reason, actionTy
 func HasCSCLI() bool {
 	_, err := exec.LookPath("cscli")
 	return err == nil
+}
+
+func sanitizeReason(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 80 {
+			break
+		}
+	}
+	s := strings.TrimLeft(strings.TrimSpace(b.String()), "-=@+\t\r\n")
+	if s == "" {
+		return "manual/console-ban"
+	}
+	return s
 }
 
 // ValidateIPOrCIDR strictly validates an IPv4/IPv6 address or CIDR prefix.

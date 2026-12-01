@@ -23,6 +23,7 @@ import (
 const (
 	CookieName       = "crowdsec_ui_sid"
 	maxTrackedIPs    = 4096
+	maxLockedIPs     = 16384
 	maxActiveSession = 256
 	failureWindow    = 10 * time.Minute
 )
@@ -41,7 +42,7 @@ type LockoutError struct {
 }
 
 func (e *LockoutError) Error() string {
-	return fmt.Sprintf("触发防爆破保护：当前 IP (%s) 已被锁定，请在 %d 秒后重试", e.IP, e.RemainingSec)
+	return fmt.Sprintf("触发防爆破保护：当前来源 (%s) 已被锁定，请在 %d 秒后重试", e.IP, e.RemainingSec)
 }
 
 // AuthFailureError carries remaining attempts before lockout.
@@ -51,7 +52,7 @@ type AuthFailureError struct {
 }
 
 func (e *AuthFailureError) Error() string {
-	return fmt.Sprintf("用户名或密码错误（剩余可尝试次数：%d/%d）", e.RemainingAttempts, e.MaxAttempts)
+	return fmt.Sprintf("认证凭据错误（剩余可尝试次数：%d/%d）", e.RemainingAttempts, e.MaxAttempts)
 }
 
 type ipAttemptRecord struct {
@@ -62,7 +63,7 @@ type ipAttemptRecord struct {
 	blockedUntil time.Time
 }
 
-// LockedIPInfo describes a currently locked client IP for the security audit UI.
+// LockedIPInfo describes a currently locked client IP/subnet for the security audit UI.
 type LockedIPInfo struct {
 	IP           string    `json:"ip"`
 	Failures     int       `json:"failures"`
@@ -131,44 +132,82 @@ func NewGuard(cfgMgr *config.Manager) *Guard {
 	}
 }
 
-// ExtractClientIP extracts and normalizes the client IP safely.
+// ExtractClientIP extracts the real client IP safely:
+// 1. Only honors proxy headers when TrustProxy is enabled AND the direct TCP peer is a trusted loopback/private proxy.
+// 2. Walks X-Forwarded-For right-to-left, returning the rightmost non-trusted IP so client-prepended spoofed IPs are ignored.
 func (g *Guard) ExtractClientIP(r *http.Request) string {
+	remoteHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		remoteHost = strings.TrimSpace(r.RemoteAddr)
+	}
+	peerAddr, peerOK := parseUnmappedAddr(remoteHost)
+
 	cfg := g.cfgMgr.Get()
-	if cfg.TrustProxy {
+	if cfg.TrustProxy && peerOK && isTrustedProxyPeer(peerAddr) {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
-			if first := normalizeIP(strings.TrimSpace(parts[0])); first != "" {
-				return first
+			var lastValid string
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand, ok := parseUnmappedAddr(strings.TrimSpace(parts[i]))
+				if !ok {
+					continue
+				}
+				lastValid = cand.String()
+				if !isTrustedProxyPeer(cand) {
+					return cand.String()
+				}
+			}
+			if lastValid != "" {
+				return lastValid
 			}
 		}
-		if xri := normalizeIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); xri != "" {
-			return xri
+		if xri, ok := parseUnmappedAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ok {
+			return xri.String()
 		}
 	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		host = strings.TrimSpace(r.RemoteAddr)
+
+	if peerOK {
+		return peerAddr.String()
 	}
-	if norm := normalizeIP(host); norm != "" {
-		return norm
+	if remoteHost != "" {
+		return remoteHost
 	}
 	return "unknown"
 }
 
-func normalizeIP(raw string) string {
+func parseUnmappedAddr(raw string) (netip.Addr, bool) {
 	addr, err := netip.ParseAddr(raw)
 	if err != nil {
-		return raw
+		return netip.Addr{}, false
 	}
-	return addr.Unmap().String()
+	return addr.Unmap(), true
 }
 
-// CheckLocked checks if an IP is currently locked without consuming CPU on password hashing.
+func isTrustedProxyPeer(addr netip.Addr) bool {
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
+// rateLimitBucketKey groups IPv6 addresses by /64 subnet prefix so single-interface IPv6 rotation cannot evade lockouts.
+func rateLimitBucketKey(clientIP string) string {
+	addr, ok := parseUnmappedAddr(clientIP)
+	if !ok {
+		return clientIP
+	}
+	if addr.Is6() && !addr.IsLoopback() {
+		if pfx, err := addr.Prefix(64); err == nil {
+			return pfx.String()
+		}
+	}
+	return addr.String()
+}
+
+// CheckLocked checks if an IP (or its IPv6 /64 prefix) is currently locked without consuming CPU on hashing.
 func (g *Guard) CheckLocked(clientIP string) *LockoutError {
+	key := rateLimitBucketKey(clientIP)
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	rec, ok := g.attempts[clientIP]
+	rec, ok := g.attempts[key]
 	if !ok {
 		return nil
 	}
@@ -178,7 +217,7 @@ func (g *Guard) CheckLocked(clientIP string) *LockoutError {
 			rem = 1
 		}
 		return &LockoutError{
-			IP:           clientIP,
+			IP:           key,
 			RemainingSec: rem,
 			Strikes:      rec.strikes,
 		}
@@ -193,10 +232,11 @@ func (g *Guard) Authenticate(ctx context.Context, clientIP, username, password s
 	}
 
 	cfg := g.cfgMgr.Get()
+	bucketKey := rateLimitBucketKey(clientIP)
 
 	// Fast path for repeated valid HTTP Basic Auth requests within 30s
 	if !createSession && cfg.PasswordHash != "" {
-		cacheKey := sha256.Sum256([]byte(clientIP + "\x00" + username + "\x00" + password + "\x00" + cfg.AuthUsername + "\x00" + cfg.PasswordHash))
+		cacheKey := sha256.Sum256([]byte(bucketKey + "\x00" + username + "\x00" + password + "\x00" + cfg.AuthUsername + "\x00" + cfg.PasswordHash))
 		now := time.Now()
 		g.mu.Lock()
 		if exp, ok := g.basicCache[cacheKey]; ok && exp.After(now) {
@@ -217,103 +257,21 @@ func (g *Guard) Authenticate(ctx context.Context, clientIP, username, password s
 	}
 
 	valid := verifyConstantTime(username, password, cfg.AuthUsername, cfg.PasswordSalt, cfg.PasswordHash)
-	now := time.Now()
-
 	if !valid {
-		g.failedTotal.Add(1)
-		maxRetry := cfg.AuthMaxRetry
-		if maxRetry < 2 {
-			maxRetry = 5
-		}
-		banMin := cfg.AuthBanMinutes
-		if banMin < 1 {
-			banMin = 15
-		}
-
-		g.mu.Lock()
-		g.pruneAttemptsLocked(now)
-		rec, exists := g.attempts[clientIP]
-		if !exists {
-			rec = &ipAttemptRecord{firstFailAt: now}
-			g.attempts[clientIP] = rec
-		} else if now.Sub(rec.lastFailAt) > failureWindow {
-			// Reset window if previous failures were long ago
-			rec.failures = 0
-			rec.firstFailAt = now
-		}
-
-		rec.failures++
-		rec.lastFailAt = now
-		failCount := rec.failures
-
-		var lockErr *LockoutError
-		if failCount >= maxRetry {
-			rec.strikes++
-			rec.failures = 0
-			// Escalate lockout duration 2^(strikes-1), capped at 24h
-			multiplier := 1 << minInt(rec.strikes-1, 6)
-			lockDur := time.Duration(banMin*multiplier) * time.Minute
-			if lockDur > 24*time.Hour {
-				lockDur = 24 * time.Hour
-			}
-			rec.blockedUntil = now.Add(lockDur)
-			g.lockoutTotal.Add(1)
-			lockErr = &LockoutError{
-				IP:           clientIP,
-				RemainingSec: int64(lockDur.Seconds()),
-				Strikes:      rec.strikes,
-			}
-			g.pushAuditLocked(AuditEvent{
-				Timestamp: now,
-				Kind:      "lockout",
-				IP:        clientIP,
-				Username:  truncateStr(username, 32),
-				Detail:    fmt.Sprintf("连续失败 %d 次，触发第 %d 级封锁 (%s)", maxRetry, rec.strikes, lockDur),
-			})
-			log.Printf("[AUTH-BAN] 触发防爆破锁定 IP=%s 尝试账号=%q 锁定时长=%s", clientIP, truncateStr(username, 32), lockDur)
-		} else {
-			remAttempts := maxRetry - failCount
-			g.pushAuditLocked(AuditEvent{
-				Timestamp: now,
-				Kind:      "login_fail",
-				IP:        clientIP,
-				Username:  truncateStr(username, 32),
-				Detail:    fmt.Sprintf("密码校验失败 (剩余尝试 %d/%d)", remAttempts, maxRetry),
-			})
-			log.Printf("[AUTH-WARN] 登录失败 IP=%s 尝试账号=%q (第 %d/%d 次)", clientIP, truncateStr(username, 32), failCount, maxRetry)
-		}
-		g.mu.Unlock()
-
-		// Progressive tarpit delay to throttle automated credential stuffing
-		if g.TarpitBase > 0 {
-			delay := time.Duration(minInt(failCount, 6)) * g.TarpitBase
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-
-		if lockErr != nil {
-			return nil, lockErr
-		}
-		return nil, &AuthFailureError{
-			RemainingAttempts: maxRetry - failCount,
-			MaxAttempts:       maxRetry,
-		}
+		return nil, g.recordFailure(ctx, clientIP, username, cfg)
 	}
 
-	// Valid credentials!
+	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if rec, ok := g.attempts[clientIP]; ok {
+	if rec, ok := g.attempts[bucketKey]; ok {
 		rec.failures = 0
 		rec.blockedUntil = time.Time{}
 	}
 
 	if !createSession {
-		cacheKey := sha256.Sum256([]byte(clientIP + "\x00" + username + "\x00" + password + "\x00" + cfg.AuthUsername + "\x00" + cfg.PasswordHash))
+		cacheKey := sha256.Sum256([]byte(bucketKey + "\x00" + username + "\x00" + password + "\x00" + cfg.AuthUsername + "\x00" + cfg.PasswordHash))
 		if len(g.basicCache) > 512 {
 			g.basicCache = make(map[[32]byte]time.Time)
 		}
@@ -345,6 +303,107 @@ func (g *Guard) Authenticate(ctx context.Context, clientIP, username, password s
 	return sess, nil
 }
 
+// ValidateBearerToken checks optional static API Bearer token in constant time AND enforces anti-brute-force lockout on failures!
+func (g *Guard) ValidateBearerToken(ctx context.Context, clientIP, candidate string) (bool, error) {
+	cfg := g.cfgMgr.Get()
+	if cfg.AuthToken == "" || candidate == "" {
+		return false, nil
+	}
+	if lockErr := g.CheckLocked(clientIP); lockErr != nil {
+		return false, lockErr
+	}
+	h1 := sha256.Sum256([]byte(candidate))
+	h2 := sha256.Sum256([]byte(cfg.AuthToken))
+	if subtle.ConstantTimeCompare(h1[:], h2[:]) == 1 {
+		return true, nil
+	}
+	return false, g.recordFailure(ctx, clientIP, "api-token", cfg)
+}
+
+func (g *Guard) recordFailure(ctx context.Context, clientIP, actorLabel string, cfg config.Config) error {
+	now := time.Now()
+	bucketKey := rateLimitBucketKey(clientIP)
+	g.failedTotal.Add(1)
+
+	maxRetry := cfg.AuthMaxRetry
+	if maxRetry < 2 {
+		maxRetry = 5
+	}
+	banMin := cfg.AuthBanMinutes
+	if banMin < 1 {
+		banMin = 15
+	}
+
+	g.mu.Lock()
+	g.pruneAttemptsLocked(now)
+	rec, exists := g.attempts[bucketKey]
+	if !exists {
+		rec = &ipAttemptRecord{firstFailAt: now}
+		g.attempts[bucketKey] = rec
+	} else if now.Sub(rec.lastFailAt) > failureWindow {
+		rec.failures = 0
+		rec.firstFailAt = now
+	}
+
+	rec.failures++
+	rec.lastFailAt = now
+	failCount := rec.failures
+
+	var lockErr *LockoutError
+	if failCount >= maxRetry {
+		rec.strikes++
+		rec.failures = 0
+		multiplier := 1 << minInt(rec.strikes-1, 6)
+		lockDur := time.Duration(banMin*multiplier) * time.Minute
+		if lockDur > 24*time.Hour {
+			lockDur = 24 * time.Hour
+		}
+		rec.blockedUntil = now.Add(lockDur)
+		g.lockoutTotal.Add(1)
+		lockErr = &LockoutError{
+			IP:           bucketKey,
+			RemainingSec: int64(lockDur.Seconds()),
+			Strikes:      rec.strikes,
+		}
+		g.pushAuditLocked(AuditEvent{
+			Timestamp: now,
+			Kind:      "lockout",
+			IP:        bucketKey,
+			Username:  truncateStr(actorLabel, 32),
+			Detail:    fmt.Sprintf("连续失败 %d 次，触发第 %d 级封锁 (%s)", maxRetry, rec.strikes, lockDur),
+		})
+		log.Printf("[AUTH-BAN] 触发防爆破锁定 来源=%s 尝试标识=%q 锁定时长=%s", bucketKey, truncateStr(actorLabel, 32), lockDur)
+	} else {
+		remAttempts := maxRetry - failCount
+		g.pushAuditLocked(AuditEvent{
+			Timestamp: now,
+			Kind:      "login_fail",
+			IP:        bucketKey,
+			Username:  truncateStr(actorLabel, 32),
+			Detail:    fmt.Sprintf("凭据校验失败 (剩余尝试 %d/%d)", remAttempts, maxRetry),
+		})
+		log.Printf("[AUTH-WARN] 鉴权失败 来源=%s 尝试标识=%q (第 %d/%d 次)", bucketKey, truncateStr(actorLabel, 32), failCount, maxRetry)
+	}
+	g.mu.Unlock()
+
+	if g.TarpitBase > 0 {
+		delay := time.Duration(minInt(failCount, 6)) * g.TarpitBase
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+
+	if lockErr != nil {
+		return lockErr
+	}
+	return &AuthFailureError{
+		RemainingAttempts: maxRetry - failCount,
+		MaxAttempts:       maxRetry,
+	}
+}
+
 // ValidateSession checks cookie session validity and extends sliding expiration.
 func (g *Guard) ValidateSession(token string) (*Session, bool) {
 	token = strings.TrimSpace(token)
@@ -368,24 +427,9 @@ func (g *Guard) ValidateSession(token string) (*Session, bool) {
 		delete(g.sessions, token)
 		return nil, false
 	}
-	// Sliding session renewal
 	sess.ExpiresAt = now.Add(ttl)
 	copySess := *sess
 	return &copySess, true
-}
-
-// ValidateBearerToken checks optional static API Bearer token in constant time (also honoring IP lockout).
-func (g *Guard) ValidateBearerToken(clientIP, candidate string) bool {
-	cfg := g.cfgMgr.Get()
-	if cfg.AuthToken == "" || candidate == "" {
-		return false
-	}
-	if g.CheckLocked(clientIP) != nil {
-		return false
-	}
-	h1 := sha256.Sum256([]byte(candidate))
-	h2 := sha256.Sum256([]byte(cfg.AuthToken))
-	return subtle.ConstantTimeCompare(h1[:], h2[:]) == 1
 }
 
 func (g *Guard) DestroySession(token string) {
@@ -397,7 +441,7 @@ func (g *Guard) DestroySession(token string) {
 	g.mu.Unlock()
 }
 
-// InvalidateOtherSessions revokes all sessions except keepToken and clears Basic Auth cache (e.g. after password change).
+// InvalidateOtherSessions revokes all sessions except keepToken and clears Basic Auth cache.
 func (g *Guard) InvalidateOtherSessions(keepToken, username, ip string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -418,19 +462,23 @@ func (g *Guard) InvalidateOtherSessions(keepToken, username, ip string) {
 	})
 }
 
-// UnlockIP manually clears brute-force lockout state for a specific IP.
+// UnlockIP manually clears brute-force lockout state for a specific IP or IPv6 /64 bucket.
 func (g *Guard) UnlockIP(targetIP, operatorIP string) bool {
 	targetIP = strings.TrimSpace(targetIP)
+	bucketKey := rateLimitBucketKey(targetIP)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, ok := g.attempts[targetIP]; ok {
+	_, okRaw := g.attempts[targetIP]
+	_, okBucket := g.attempts[bucketKey]
+	if okRaw || okBucket {
 		delete(g.attempts, targetIP)
+		delete(g.attempts, bucketKey)
 		g.pushAuditLocked(AuditEvent{
 			Timestamp: time.Now(),
 			Kind:      "unlock",
 			IP:        targetIP,
 			Username:  g.cfgMgr.Get().AuthUsername,
-			Detail:    fmt.Sprintf("管理员 (%s) 手动解除 IP 登录锁定", operatorIP),
+			Detail:    fmt.Sprintf("管理员 (%s) 手动解除登录锁定", operatorIP),
 		})
 		return true
 	}
@@ -475,24 +523,44 @@ func (g *Guard) Summary() SecuritySummary {
 	}
 }
 
+// pruneAttemptsLocked purges expired records and, if needed, evicts ONLY unblocked entries first,
+// guaranteeing that single-shot botnet probes cannot evict actively locked brute-force IPs!
 func (g *Guard) pruneAttemptsLocked(now time.Time) {
 	if len(g.attempts) < maxTrackedIPs {
 		return
 	}
-	var oldestIP string
-	var oldestTime time.Time
-	for ip, rec := range g.attempts {
-		if !rec.blockedUntil.After(now) && now.Sub(rec.lastFailAt) > failureWindow {
-			delete(g.attempts, ip)
+
+	var oldestUnblockedKey string
+	var oldestUnblockedAt time.Time
+	var oldestLockedKey string
+	var oldestLockedUntil time.Time
+	lockedCount := 0
+
+	for k, rec := range g.attempts {
+		if rec.blockedUntil.After(now) {
+			lockedCount++
+			if oldestLockedKey == "" || rec.blockedUntil.Before(oldestLockedUntil) {
+				oldestLockedKey = k
+				oldestLockedUntil = rec.blockedUntil
+			}
 			continue
 		}
-		if oldestIP == "" || rec.lastFailAt.Before(oldestTime) {
-			oldestIP = ip
-			oldestTime = rec.lastFailAt
+		if now.Sub(rec.lastFailAt) > failureWindow {
+			delete(g.attempts, k)
+			continue
+		}
+		if oldestUnblockedKey == "" || rec.lastFailAt.Before(oldestUnblockedAt) {
+			oldestUnblockedKey = k
+			oldestUnblockedAt = rec.lastFailAt
 		}
 	}
-	if len(g.attempts) >= maxTrackedIPs && oldestIP != "" {
-		delete(g.attempts, oldestIP)
+
+	if len(g.attempts) >= maxTrackedIPs && oldestUnblockedKey != "" {
+		delete(g.attempts, oldestUnblockedKey)
+		return
+	}
+	if lockedCount >= maxLockedIPs && oldestLockedKey != "" {
+		delete(g.attempts, oldestLockedKey)
 	}
 }
 

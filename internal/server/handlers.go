@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -60,13 +61,40 @@ func (s *Server) Handler() http.Handler {
 	fileServer := http.FileServer(http.FS(s.webFS))
 	mux.Handle("/", fileServer)
 
-	return s.securityHeadersMiddleware(s.authMiddleware(mux))
+	return s.securityHeadersMiddleware(s.csrfOriginMiddleware(s.authMiddleware(mux)))
 }
 
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
+	const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Content-Security-Policy", csp)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// csrfOriginMiddleware enforces strict same-origin verification on state-changing API requests,
+// defending against both cross-site and sibling-subdomain CSRF attacks.
+func (s *Server) csrfOriginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			switch r.Method {
+			case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+				if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+					writeError(w, http.StatusForbidden, "安全策略拒绝跨源状态修改请求 (Sec-Fetch-Site)")
+					return
+				}
+				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+					u, err := url.Parse(origin)
+					if err != nil || !strings.EqualFold(u.Host, r.Host) {
+						writeError(w, http.StatusForbidden, "安全策略拒绝跨源请求 (Origin mismatch)")
+						return
+					}
+				}
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -74,7 +102,6 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		// Static frontend assets and public auth status/login/logout endpoints pass through
 		if !strings.HasPrefix(path, "/api/") ||
 			path == "/api/auth/me" ||
 			path == "/api/auth/login" ||
@@ -99,48 +126,37 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// 2. Check optional static Bearer token
+		// 2. Check optional static Bearer / X-Auth-Token (brute-force protected!)
+		var candidateToken string
 		authHeader := r.Header.Get("Authorization")
 		if strings.HasPrefix(authHeader, "Bearer ") {
-			tok := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-			if s.guard.ValidateBearerToken(clientIP, tok) {
+			candidateToken = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		} else if xTok := strings.TrimSpace(r.Header.Get("X-Auth-Token")); xTok != "" {
+			candidateToken = xTok
+		}
+		if candidateToken != "" {
+			ok, err := s.guard.ValidateBearerToken(r.Context(), clientIP, candidateToken)
+			if ok {
 				next.ServeHTTP(w, r)
 				return
 			}
-		}
-		if tok := strings.TrimSpace(r.Header.Get("X-Auth-Token")); tok != "" {
-			if s.guard.ValidateBearerToken(clientIP, tok) {
-				next.ServeHTTP(w, r)
+			if err != nil {
+				s.writeAuthErr(w, err)
 				return
 			}
 		}
 
-		// 3. Check HTTP Basic Auth (protected by anti-brute-force Guard!)
+		// 3. Check HTTP Basic Auth (brute-force protected!)
 		if user, pass, hasBasic := r.BasicAuth(); hasBasic {
 			_, err := s.guard.Authenticate(r.Context(), clientIP, user, pass, false)
 			if err == nil {
 				next.ServeHTTP(w, r)
 				return
 			}
-			var lockErr *auth.LockoutError
-			if errors.As(err, &lockErr) {
-				w.Header().Set("Retry-After", strconv.FormatInt(lockErr.RemainingSec, 10))
-				writeJSON(w, http.StatusTooManyRequests, map[string]any{
-					"ok":              false,
-					"locked":          true,
-					"retry_after_sec": lockErr.RemainingSec,
-					"error":           lockErr.Error(),
-				})
-				return
-			}
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"ok":    false,
-				"error": err.Error(),
-			})
+			s.writeAuthErr(w, err)
 			return
 		}
 
-		// Prompt Basic Auth header only for CLI clients like curl
 		if strings.Contains(strings.ToLower(r.UserAgent()), "curl/") {
 			w.Header().Set("WWW-Authenticate", `Basic realm="CrowdSec-UI"`)
 		}
@@ -150,6 +166,32 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			"error":         "未登录或会话已过期，请先登录控制台",
 		})
 	})
+}
+
+func (s *Server) writeAuthErr(w http.ResponseWriter, err error) {
+	var lockErr *auth.LockoutError
+	if errors.As(err, &lockErr) {
+		w.Header().Set("Retry-After", strconv.FormatInt(lockErr.RemainingSec, 10))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":              false,
+			"locked":          true,
+			"retry_after_sec": lockErr.RemainingSec,
+			"strikes":         lockErr.Strikes,
+			"error":           lockErr.Error(),
+		})
+		return
+	}
+	var failErr *auth.AuthFailureError
+	if errors.As(err, &failErr) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"ok":                 false,
+			"remaining_attempts": failErr.RemainingAttempts,
+			"max_attempts":       failErr.MaxAttempts,
+			"error":              failErr.Error(),
+		})
+		return
+	}
+	writeError(w, http.StatusUnauthorized, err.Error())
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
@@ -212,33 +254,15 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	clientIP := s.guard.ExtractClientIP(r)
 	sess, err := s.guard.Authenticate(r.Context(), clientIP, strings.TrimSpace(req.Username), req.Password, true)
 	if err != nil {
-		var lockErr *auth.LockoutError
-		if errors.As(err, &lockErr) {
-			w.Header().Set("Retry-After", strconv.FormatInt(lockErr.RemainingSec, 10))
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{
-				"ok":              false,
-				"locked":          true,
-				"retry_after_sec": lockErr.RemainingSec,
-				"strikes":         lockErr.Strikes,
-				"error":           lockErr.Error(),
-			})
-			return
-		}
-		var failErr *auth.AuthFailureError
-		if errors.As(err, &failErr) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"ok":                 false,
-				"remaining_attempts": failErr.RemainingAttempts,
-				"max_attempts":       failErr.MaxAttempts,
-				"error":              failErr.Error(),
-			})
-			return
-		}
-		writeError(w, http.StatusUnauthorized, err.Error())
+		s.writeAuthErr(w, err)
 		return
 	}
 
-	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	ttlHours := cfg.SessionTTLHours
+	if ttlHours < 1 {
+		ttlHours = 24
+	}
+	isHTTPS := r.TLS != nil || (cfg.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 	http.SetCookie(w, &http.Cookie{
 		Name:     auth.CookieName,
 		Value:    sess.Token,
@@ -246,7 +270,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		Secure:   isHTTPS,
 		SameSite: http.SameSiteStrictMode,
-		MaxAge:   cfg.SessionTTLHours * 3600,
+		MaxAge:   ttlHours * 3600,
 	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -292,8 +316,12 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 	cfg := s.cfgMgr.Get()
 	clientIP := s.guard.ExtractClientIP(r)
 
-	// Verify current password using brute-force Guard first
 	if _, err := s.guard.Authenticate(r.Context(), clientIP, cfg.AuthUsername, req.CurrentPassword, false); err != nil {
+		var lockErr *auth.LockoutError
+		if errors.As(err, &lockErr) {
+			s.writeAuthErr(w, lockErr)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "当前原密码验证失败: "+err.Error())
 		return
 	}
@@ -395,14 +423,14 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 		for _, d := range res.Items {
 			_ = cw.Write([]string{
 				strconv.FormatInt(d.ID, 10),
-				d.Value,
-				d.Scope,
-				d.Type,
-				d.Origin,
-				d.Scenario,
-				d.Country,
-				d.ASName,
-				d.Duration,
+				sanitizeCSVCell(d.Value),
+				sanitizeCSVCell(d.Scope),
+				sanitizeCSVCell(d.Type),
+				sanitizeCSVCell(d.Origin),
+				sanitizeCSVCell(d.Scenario),
+				sanitizeCSVCell(d.Country),
+				sanitizeCSVCell(d.ASName),
+				sanitizeCSVCell(d.Duration),
 				d.Until.Format(time.RFC3339),
 			})
 		}
@@ -421,6 +449,18 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, res)
+}
+
+// sanitizeCSVCell neutralizes spreadsheet formula injection (=, +, -, @, tab, CR).
+func sanitizeCSVCell(v string) string {
+	if v == "" {
+		return ""
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
 }
 
 func (s *Server) handleCheckIP(w http.ResponseWriter, r *http.Request) {
@@ -506,15 +546,19 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ch, history, unsubscribe, err := s.engine.SubscribeSSE()
+	if err != nil {
+		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	defer unsubscribe()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch, history, unsubscribe := s.engine.SubscribeSSE()
-	defer unsubscribe()
-
-	if histBytes, err := json.Marshal(history); err == nil {
+	if histBytes, mErr := json.Marshal(history); mErr == nil {
 		fmt.Fprintf(w, "event: history\ndata: %s\n\n", histBytes)
 		flusher.Flush()
 	}
@@ -530,13 +574,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			if data, err := json.Marshal(ev); err == nil {
+			if data, mErr := json.Marshal(ev); mErr == nil {
 				fmt.Fprintf(w, "event: stream\ndata: %s\n\n", data)
 				flusher.Flush()
 			}
 		case <-ticker.C:
 			st := s.engine.Status()
-			if data, err := json.Marshal(st); err == nil {
+			if data, mErr := json.Marshal(st); mErr == nil {
 				fmt.Fprintf(w, "event: heartbeat\ndata: %s\n\n", data)
 				flusher.Flush()
 			}
@@ -556,7 +600,7 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err := s.cfgMgr.Update(patch)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存配置失败: %v", err))
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("更新配置被拒绝: %v", err))
 		return
 	}
 	s.engine.TriggerResync(true)
